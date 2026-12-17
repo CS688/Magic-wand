@@ -30,7 +30,7 @@
     [0] type  [1] round  [2..3] seq  [4..19] payload
   BLOB transfer: BEGIN (kind, size, chunks, CRC32, n) -> CHUNKs (16 bytes) -> END.
   Receiver answers ACK, or NACK with a bitmap of missing chunks; only those are resent.
-  Weights are sent as 16-bit floats (564 params -> 1128 bytes -> 71 chunks). All boards
+  Weights are sent as 16-bit floats (547 params -> 1094 bytes -> 69 chunks). All boards
   use exactly the same (16-bit rounded) global model.
 */
 
