@@ -1,4 +1,5 @@
 # Magic-wand
+![](img.png)
 # Federated gesture learning on Arduino Nano 33 BLE Sense
  
 Three Arduino Nano 33 BLE Sense boards learn to recognise three hand gestures **together**, without sharing their raw sensor data. Each board records only its own gesture, trains a small neural network **on the microcontroller itself**, and exchanges model weights with the other boards over **Bluetooth Low Energy**. After a few rounds of federated averaging, every board can recognise all three gestures.
