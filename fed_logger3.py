@@ -1,14 +1,24 @@
 """
-Serial terminal + evaluation logger for the coordinator board (board A), works for 2-4 boards.
+Serial terminal + logger for the gesture boards (works for 2-4 boards).
 
   pip install pyserial matplotlib
-  python fed_logger.py --port COM3
+  python fed_logger3_v3.py --port /dev/cu.usbmodem101
 
 Everything the board prints is shown here, and what you type is sent to the board
-(collect, go, fedtrain 30, infer, ...), so you don't need the Arduino Serial Monitor.
-Lines starting with "CSV," are saved to results/fedtrain_<time>.csv.
-Type 'quit' to exit; if matplotlib is installed, the accuracy/loss curves are plotted.
-Close the Arduino Serial Monitor first (only one program can use the port).
+(collect, go, fedtrain 30, infer, dump, confusion, ...), so you don't need the Arduino
+Serial Monitor. Close the Arduino Serial Monitor first (only one program can use the port).
+
+Saved automatically in results/ (or --outdir):
+  "CSV,"  lines  -> fedtrain_<time>.csv        per-round evaluation (board A, during fedtrain)
+  "FEAT," lines  -> features_<board>_<time>.csv  feature rows (any board, after 'dump')
+  "CONF," lines  -> confusion_<time>.csv         confusion matrix (any board, after 'confusion')
+
+Use it on board A for training, and on each board once for 'dump' (one port at a time,
+or one terminal per board). Type 'quit' to exit; the training curves are then plotted.
+
+Sending data back to a board (e.g. after uploading a new sketch, which erases the flash):
+  :send results/features_B_20261228_101500.csv
+The board stores the rows in its flash again, so 'collect' isn't needed.
 """
 import argparse
 import csv
@@ -17,6 +27,49 @@ import threading
 import time
 
 import serial
+
+# prefix -> (file name start, first header field)
+STREAMS = {"CSV": ("fedtrain", "round"), "FEAT": ("features", "board"), "CONF": ("confusion", "true")}
+
+
+class Stream:
+    """One kind of CSV output. A header line starts a new file; the file is opened at the
+    first data row so its name can include the board letter (features)."""
+
+    def __init__(self, prefix, outdir):
+        self.name, self.header_key = STREAMS[prefix]
+        self.outdir = outdir
+        self.header = None
+        self.file = None
+        self.writer = None
+        self.rows = []
+        self.path = None
+
+    def add(self, fields):
+        if fields and fields[0] == self.header_key:        # header -> new table
+            self.close()
+            self.header = fields
+            self.rows = []
+            return
+        if self.header is None:
+            return
+        if self.file is None:
+            os.makedirs(self.outdir, exist_ok=True)
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            board = f"{fields[0]}_" if self.name == "features" else ""
+            self.path = os.path.join(self.outdir, f"{self.name}_{board}{stamp}.csv")
+            self.file = open(self.path, "w", newline="")
+            self.writer = csv.writer(self.file)
+            self.writer.writerow(self.header)
+            print(f"(saving {self.name} to {self.path})")
+        self.writer.writerow(fields)
+        self.file.flush()
+        self.rows.append(fields)
+
+    def close(self):
+        if self.file is not None:
+            self.file.close()
+        self.file = None
 
 
 def reader(ser, state):
@@ -30,29 +83,9 @@ def reader(ser, state):
         if not line:
             continue
         print(line)
-        if line.startswith("CSV,"):
-            fields = line.split(",")[1:]
-            if fields[0] == "round":                    # header = a new training run
-                state["file"] = start_csv(state, fields)
-            elif state["file"] is not None:
-                state["writer"].writerow(fields)
-                state["file"].flush()
-                state["rows"].append(fields)
-
-
-def start_csv(state, header):
-    if state["file"] is not None:
-        state["file"].close()
-    os.makedirs(state["outdir"], exist_ok=True)
-    path = os.path.join(state["outdir"], time.strftime("fedtrain_%Y%m%d_%H%M%S.csv"))
-    f = open(path, "w", newline="")
-    state["writer"] = csv.writer(f)
-    state["writer"].writerow(header)
-    state["rows"] = []
-    state["header"] = header
-    state["path"] = path
-    print(f"(logging evaluation to {path})")
-    return f
+        prefix, _, rest = line.partition(",")
+        if prefix in state["streams"] and rest:
+            state["streams"][prefix].add(rest.split(","))
 
 
 def plot(header, rows, path):
@@ -86,6 +119,24 @@ def plot(header, rows, path):
     plt.show()
 
 
+def send_features(ser, path):
+    """Send a features_*.csv file (saved after 'dump') back to the board with its 'import' command."""
+    try:
+        with open(path) as f:
+            lines = [l.strip() for l in f if l.strip()]
+    except OSError as e:
+        print(f"Can't read {path}: {e}")
+        return
+    ser.write(b"import\n")
+    time.sleep(0.5)                                  # let the board enter import mode
+    for line in lines:
+        ser.write(("FEAT," + line + "\n").encode())
+        time.sleep(0.02)                             # gentle pace for the board's input buffer
+    ser.write(b"FEAT_END\n")
+    rows = len(lines) - (1 if lines and lines[0].startswith("board,") else 0)
+    print(f"(sent {rows} rows from {path})")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", required=True, help="e.g. COM3 or /dev/ttyACM0")
@@ -95,25 +146,30 @@ def main():
     args = ap.parse_args()
 
     ser = serial.Serial(args.port, args.baud, timeout=0.2)
-    state = {"running": True, "file": None, "writer": None, "rows": [], "path": None, "header": None,
-             "outdir": args.outdir}
+    state = {"running": True, "streams": {p: Stream(p, args.outdir) for p in STREAMS}}
     threading.Thread(target=reader, args=(ser, state), daemon=True).start()
 
-    print("Connected. Type commands for the board (e.g. collect, go, fedtrain 30). 'quit' to exit.")
+    print("Connected. Type commands for the board (e.g. collect, go, fedtrain 30, dump).")
+    print("':send <features file>' sends dumped data back to the board. 'quit' to exit.")
     try:
         while state["running"]:
             cmd = input()
             if cmd.strip().lower() == "quit":
                 break
+            if cmd.strip().startswith(":send "):
+                send_features(ser, cmd.strip()[6:].strip().strip('"'))
+                continue
             ser.write((cmd.strip() + "\n").encode())
     except (KeyboardInterrupt, EOFError):
         pass
     state["running"] = False
     time.sleep(0.3)
     ser.close()
-    if state["file"] is not None:
-        state["file"].close()
-        plot(state["header"], state["rows"], state["path"])
+    for s in state["streams"].values():
+        s.close()
+    fed = state["streams"]["CSV"]
+    if fed.path:
+        plot(fed.header, fed.rows, fed.path)
 
 
 if __name__ == "__main__":
