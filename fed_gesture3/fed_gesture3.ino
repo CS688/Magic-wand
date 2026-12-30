@@ -26,11 +26,16 @@
     A participant that fails in a round is skipped for that round (partial participation)
     and is reconnected at the start of the next round.
 
+  RECORDING: after the button press, hold the board still for a moment (~0.2 s), then move.
+  That rest period is the baseline that is subtracted (removes how the board is held and the
+  sensor's own offsets). Each training recording also gets AUG_COPIES varied copies
+  (size, speed, angle, noise) so the model sees more than one person's way of moving.
+
   PACKET (always 20 bytes)
     [0] type  [1] round  [2..3] seq  [4..19] payload
   BLOB transfer: BEGIN (kind, size, chunks, CRC32, n) -> CHUNKs (16 bytes) -> END.
   Receiver answers ACK, or NACK with a bitmap of missing chunks; only those are resent.
-  Weights are sent as 16-bit floats (547 params -> 1094 bytes -> 69 chunks). All boards
+  Weights are sent as 16-bit floats (547 params -> 1094 bytes -> 69 chunks with 3 boards). All boards
   use exactly the same (16-bit rounded) global model.
 */
 
@@ -40,6 +45,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include "drivers/FlashIAP.h"     // internal flash, for storing data and model
 
 // =====================================================================
 //              BOARD_ID  (the only line that differs per board)
@@ -61,25 +67,38 @@ const int   NUM_PARTICIPANTS = NUM_BOARDS - 1;             // boards B, C
 const char* CLASS_NAMES[4]   = {"gesture_A", "gesture_B", "gesture_C", "gesture_D"};
 static_assert(NUM_BOARDS >= 2 && NUM_BOARDS <= 4, "NUM_BOARDS must be 2, 3 or 4");
 static_assert(BOARD_ID >= 0 && BOARD_ID < NUM_BOARDS, "BOARD_ID must be between 0 and NUM_BOARDS - 1");
-const int   TRAIN_EXAMPLES   = 10;
-const int   TEST_EXAMPLES    = 5;
+const int   TRAIN_EXAMPLES   = 20;
+const int   TEST_EXAMPLES    = 20;
 
 const int   NUM_SAMPLES      = 119;
 const unsigned long MOTION_TIMEOUT_MS = 3000;
 const float ACCEL_TRIGGER_G  = 0.30;
 const float GYRO_TRIGGER_DPS = 80.0;
 
+// robustness against different people and boards
+const unsigned long SETTLE_MS = 150;    // ignore the shake from pressing the button
+const int   PRE_SAMPLES       = 20;     // ~0.17 s of rest before the movement = baseline
+const bool  SUBTRACT_BASELINE = true;   // remove grip angle + sensor offsets from recordings
+const int   AUG_COPIES        = 4;      // extra varied copies per training recording (0 = off)
+const float AUG_SCALE         = 0.20;   // size  x 0.8 .. 1.2
+const float AUG_SPEED         = 0.20;   // speed x 0.8 .. 1.2
+const float AUG_ROTATE_DEG    = 15.0;   // board held up to 15 degrees differently
+const float AUG_NOISE_G       = 0.02;   // extra sensor noise
+const float AUG_NOISE_DPS     = 2.0;
+const int   MAX_TRAIN         = TRAIN_EXAMPLES * (1 + AUG_COPIES);   // feature rows per board
+static_assert(MAX_TRAIN <= 255, "too many training rows for the protocol (uint8 counts)");
+
 const int   HIDDEN           = 16;
-const int   DEFAULT_ROUNDS   = 30;
+const int   DEFAULT_ROUNDS   = 10;
 const int   MAX_ROUNDS       = 250;
 const int   LOCAL_EPOCHS     = 1;
 const float LEARNING_RATE    = 0.05;
 // regularization (only during local training; evaluation and inference use the full network)
-constexpr float DROPOUT_RATE = 0.0f;     // fraction of hidden neurons switched off per example (0 = off)
+constexpr float DROPOUT_RATE = 0.3f;     // fraction of hidden neurons switched off per example (0 = off)
 constexpr float WEIGHT_DECAY = 0.0f;     // L2 penalty on the weights, e.g. 0.001 (0 = off)
 static_assert(DROPOUT_RATE >= 0.0f && DROPOUT_RATE < 1.0f, "DROPOUT_RATE must be in [0, 1)");
 
-const uint8_t PROTOCOL_VERSION = 3;
+const uint8_t PROTOCOL_VERSION = 4;
 const unsigned long SCAN_TIMEOUT_MS      = 20000;   // finding all participants at the start
 const unsigned long RECONNECT_TIMEOUT_MS = 4000;    // per round, for lost participants
 const unsigned long REPLY_TIMEOUT_MS     = 3000;    // max silence while waiting for a board
@@ -97,7 +116,7 @@ const char* B_TO_A_UUID  = "6e4a0003-5f2b-4c3e-9d1a-8b7c6d5e4f30";   // indicate
 const int NUM_AXES       = 6;
 const int FEATS_PER_AXIS = 5;
 const int NUM_FEATURES   = NUM_AXES * FEATS_PER_AXIS;                       // 30
-const int NUM_PARAMS     = HIDDEN * NUM_FEATURES + HIDDEN + NUM_CLASSES * HIDDEN + NUM_CLASSES;  // 564
+const int NUM_PARAMS     = HIDDEN * NUM_FEATURES + HIDDEN + NUM_CLASSES * HIDDEN + NUM_CLASSES;  // 547 with 3 boards
 
 const int PKT_SIZE    = 20;
 const int PKT_PAYLOAD = 16;
@@ -122,9 +141,9 @@ const uint8_t BLOB_GLOBAL = 4;   // A -> participant: averaged weights          
 
 const int STATS_FLOATS   = 1 + 2 * NUM_FEATURES;
 const int NORM_FLOATS    = 2 * NUM_FEATURES;
-const int WEIGHT_BYTES   = NUM_PARAMS * 2;                                   // 1128
+const int WEIGHT_BYTES   = NUM_PARAMS * 2;                                   // 1094 with 3 boards
 const int MAX_BLOB_BYTES = WEIGHT_BYTES > STATS_FLOATS * 4 ? WEIGHT_BYTES : STATS_FLOATS * 4;
-const int MAX_CHUNKS     = (MAX_BLOB_BYTES + PKT_PAYLOAD - 1) / PKT_PAYLOAD; // 71
+const int MAX_CHUNKS     = (MAX_BLOB_BYTES + PKT_PAYLOAD - 1) / PKT_PAYLOAD; // 69 with 3 boards
 const int BITMAP_BYTES   = (MAX_CHUNKS + 7) / 8;                             // 9
 static_assert(BITMAP_BYTES <= PKT_PAYLOAD - 2, "chunk bitmap must fit in one NACK packet");
 
@@ -172,9 +191,10 @@ enum Mode { MODE_IDLE, MODE_INFERENCE };
 //                                 data
 // =====================================================================
 float window_[NUM_SAMPLES][NUM_AXES];
-float trainF[TRAIN_EXAMPLES][NUM_FEATURES];
+float augWin_[NUM_SAMPLES][NUM_AXES];
+float trainF[MAX_TRAIN][NUM_FEATURES];        // recordings + augmented copies
 float testF[TEST_EXAMPLES][NUM_FEATURES];
-float trainX[TRAIN_EXAMPLES][NUM_FEATURES];
+float trainX[MAX_TRAIN][NUM_FEATURES];
 float testX[TEST_EXAMPLES][NUM_FEATURES];
 int   nTrain = 0, nTest = 0;
 bool  dataReady = false;
@@ -198,6 +218,10 @@ int   globalRound = -1;           // participant: round of the adopted global mo
 int   localRound = -1;            // participant: round localModel was trained for
 
 Mode mode = MODE_IDLE;
+
+// evaluation: confusion matrix of live predictions ("truth a/b/c", then infer)
+int confusion[NUM_CLASSES][NUM_CLASSES];   // [true gesture][predicted gesture]
+int truthLabel = -1;                       // gesture the person is about to do, -1 = not set
 
 // =====================================================================
 //                                  BLE
@@ -225,6 +249,7 @@ uint32_t txCrc = 0;
 bool    pendingStats = false, pendingRound = false, pendingReqLocal = false;
 uint8_t pendingRoundNum = 0, pendingReqRound = 0, pendingEpochs = 1;
 float   pendingLr = 0.05;
+bool    pendingSaveModel = false;   // participant: save the model once the coordinator has left
 
 // =====================================================================
 //                         small helpers
@@ -545,7 +570,14 @@ void processPacket(int k, const uint8_t* p) {
     case PKT_HELLO:
       memcpy(L.hello, d, PKT_PAYLOAD);
       L.helloArrived = true;
-      if (!IS_COORD) { sendHello(0); Serial.println("Coordinator connected."); }
+      if (!IS_COORD) {
+        sendHello(0);
+        Serial.println("Coordinator connected.");
+        if (modelReady) {                         // a new training run starts: old model no longer final
+          modelReady = false;
+          if (mode == MODE_INFERENCE) { mode = MODE_IDLE; Serial.println("Inference stopped - new training started."); }
+        }
+      }
       break;
     case PKT_REQ_STATS:
       if (!IS_COORD) pendingStats = true;
@@ -572,6 +604,7 @@ void processPacket(int k, const uint8_t* p) {
         modelReady = true;
         Serial.println("Federated training finished. Type 'infer' to test the global model.");
       }
+      pendingSaveModel = true;
       break;
     case PKT_BLOB_BEGIN:
     case PKT_BLOB_CHUNK:
@@ -727,52 +760,70 @@ bool waitForTrigger() {
 // =====================================================================
 //                       recording + features
 // =====================================================================
-bool readImu(float& aX, float& aY, float& aZ, float& gX, float& gY, float& gZ) {
+bool readImu(float* s) {          // s = aX aY aZ (g), gX gY gZ (deg/s)
   if (!(IMU.accelerationAvailable() && IMU.gyroscopeAvailable())) return false;
-  IMU.readAcceleration(aX, aY, aZ);
-  IMU.readGyroscope(gX, gY, gZ);
+  IMU.readAcceleration(s[0], s[1], s[2]);
+  IMU.readGyroscope(s[3], s[4], s[5]);
   return true;
 }
 
+// 1. Waits SETTLE_MS (pressing the button shakes the board), then averages PRE_SAMPLES
+//    samples while the board is held still = the rest baseline (gravity in the current grip
+//    + the gyroscope's own offset). The baseline is fixed from then on, so even slow
+//    movements stand out from it.
+// 2. Waits for a movement relative to that baseline, then records NUM_SAMPLES samples.
+// 3. Subtracts the baseline, so grip and sensor offsets don't end up in the features.
 bool captureGesture() {
   digitalWrite(LED_BUILTIN, HIGH); delay(80); digitalWrite(LED_BUILTIN, LOW);
-  Serial.println("  Move now...");
-  float aX, aY, aZ, gX, gY, gZ;
+  Serial.println("  Hold still a moment, then move...");
+  float base[NUM_AXES], s[NUM_AXES];
+  for (int a = 0; a < NUM_AXES; a++) base[a] = 0;
 
+  unsigned long t0 = millis();
+  while (millis() - t0 < SETTLE_MS) { BLE.poll(); readImu(s); }   // discard
+
+  int count = 0;
   unsigned long start = millis();
-  bool moving = false;
-  while (!moving) {
+  while (true) {
     BLE.poll();
     if (millis() - start > MOTION_TIMEOUT_MS) return false;
-    if (readImu(aX, aY, aZ, gX, gY, gZ)) {
-      float aMag = sqrtf(aX * aX + aY * aY + aZ * aZ);
-      float gMag = sqrtf(gX * gX + gY * gY + gZ * gZ);
-      moving = fabsf(aMag - 1.0f) > ACCEL_TRIGGER_G || gMag > GYRO_TRIGGER_DPS;
+    if (!readImu(s)) continue;
+    if (count < PRE_SAMPLES) {                    // still building the baseline
+      for (int a = 0; a < NUM_AXES; a++) base[a] += s[a] / PRE_SAMPLES;
+      count++;
+      continue;
     }
+    float da = 0, dg = 0;
+    for (int a = 0; a < 3; a++) { float d = s[a] - base[a]; da += d * d; }
+    for (int a = 3; a < 6; a++) { float d = s[a] - base[a]; dg += d * d; }
+    if (sqrtf(da) > ACCEL_TRIGGER_G || sqrtf(dg) > GYRO_TRIGGER_DPS) break;
   }
+  if (!SUBTRACT_BASELINE) for (int a = 0; a < NUM_AXES; a++) base[a] = 0;
 
   digitalWrite(LED_BUILTIN, HIGH);
   int n = 0;
-  while (true) {
-    window_[n][0] = aX; window_[n][1] = aY; window_[n][2] = aZ;
-    window_[n][3] = gX; window_[n][4] = gY; window_[n][5] = gZ;
+  while (true) {                                  // the triggering sample is sample 0
+    for (int a = 0; a < NUM_AXES; a++) window_[n][a] = s[a] - base[a];
     if (++n >= NUM_SAMPLES) break;
-    while (!readImu(aX, aY, aZ, gX, gY, gZ)) BLE.poll();
+    while (!readImu(s)) BLE.poll();
   }
   digitalWrite(LED_BUILTIN, LOW);
   return true;
 }
 
-void extractFeatures(float* out) {
+// Per axis: mean, standard deviation, min, max, mean absolute change.
+// w = NUM_SAMPLES x NUM_AXES values; gyro is divided by 100 to get similar ranges.
+void extractFeatures(const float* w, float* out) {
   for (int a = 0; a < NUM_AXES; a++) {
     float scale = (a >= 3) ? 0.01f : 1.0f;
-    float sum = 0, sumSq = 0, mn = 1e9f, mx = -1e9f, diff = 0;
+    float sum = 0, sumSq = 0, mn = 1e9f, mx = -1e9f, diff = 0, prev = 0;
     for (int i = 0; i < NUM_SAMPLES; i++) {
-      float v = window_[i][a] * scale;
+      float v = w[i * NUM_AXES + a] * scale;
       sum += v; sumSq += v * v;
       if (v < mn) mn = v;
       if (v > mx) mx = v;
-      if (i > 0) diff += fabsf(v - window_[i - 1][a] * scale);
+      if (i > 0) diff += fabsf(v - prev);
+      prev = v;
     }
     float mean = sum / NUM_SAMPLES;
     float var  = sumSq / NUM_SAMPLES - mean * mean;
@@ -785,6 +836,49 @@ void extractFeatures(float* out) {
   }
 }
 
+float randUniform(float limit);
+
+// Makes a slightly different version of a recording, as if someone else had done it:
+// bigger/smaller, faster/slower, board held at a slightly different angle, a bit of noise.
+void augmentWindow(const float* src, float* dst) {
+  float scale = 1.0f + randUniform(AUG_SCALE);
+  float speed = 1.0f + randUniform(AUG_SPEED);
+
+  // random rotation (Rodrigues): random axis, angle up to AUG_ROTATE_DEG
+  float k[3] = {randUniform(1), randUniform(1), randUniform(1)};
+  float kn = sqrtf(k[0] * k[0] + k[1] * k[1] + k[2] * k[2]);
+  if (kn < 1e-3f) { k[0] = 0; k[1] = 0; k[2] = 1; kn = 1; }
+  for (int i = 0; i < 3; i++) k[i] /= kn;
+  float th = randUniform(AUG_ROTATE_DEG * (float)M_PI / 180.0f), c = cosf(th), sn = sinf(th);
+  float R[3][3];
+  for (int i = 0; i < 3; i++)
+    for (int j = 0; j < 3; j++) R[i][j] = (i == j ? c : 0) + (1 - c) * k[i] * k[j];
+  R[0][1] -= sn * k[2]; R[0][2] += sn * k[1];
+  R[1][0] += sn * k[2]; R[1][2] -= sn * k[0];
+  R[2][0] -= sn * k[1]; R[2][1] += sn * k[0];
+
+  for (int i = 0; i < NUM_SAMPLES; i++) {
+    // time stretch: read the original at position i * speed (linear interpolation)
+    float pos = i * speed;
+    int i0 = (int)pos;
+    float fr = pos - i0;
+    if (i0 >= NUM_SAMPLES - 1) { i0 = NUM_SAMPLES - 1; fr = 0; }
+    int i1 = i0 < NUM_SAMPLES - 1 ? i0 + 1 : i0;
+    float v[NUM_AXES];
+    for (int a = 0; a < NUM_AXES; a++)
+      v[a] = src[i0 * NUM_AXES + a] * (1 - fr) + src[i1 * NUM_AXES + a] * fr;
+    for (int part = 0; part < 2; part++) {        // rotate accel and gyro vectors
+      float* p = v + 3 * part;
+      float r0 = R[0][0] * p[0] + R[0][1] * p[1] + R[0][2] * p[2];
+      float r1 = R[1][0] * p[0] + R[1][1] * p[1] + R[1][2] * p[2];
+      float r2 = R[2][0] * p[0] + R[2][1] * p[1] + R[2][2] * p[2];
+      p[0] = r0; p[1] = r1; p[2] = r2;
+    }
+    for (int a = 0; a < 3; a++) dst[i * NUM_AXES + a] = v[a] * scale + randUniform(AUG_NOISE_G);
+    for (int a = 3; a < 6; a++) dst[i * NUM_AXES + a] = v[a] * scale * speed + randUniform(AUG_NOISE_DPS);
+  }
+}
+
 void standardize(const float* in, float* out) {
   for (int j = 0; j < NUM_FEATURES; j++) out[j] = (in[j] - featMean[j]) / featStd[j];
 }
@@ -794,19 +888,271 @@ void standardizeAll() {
   for (int i = 0; i < nTest; i++)  standardize(testF[i], testX[i]);
 }
 
-bool recordSet(float* dst, int count, const char* setName, int& filled) {
+// Records `count` gestures. Each recording adds 1 + copies feature rows to dst.
+// filled = number of rows written. false = cancelled.
+bool recordSet(float* dst, int count, const char* setName, int copies, int& filled) {
   filled = 0;
-  while (filled < count) {
+  int rec = 0;
+  while (rec < count) {
     Serial.print("["); Serial.print(CLASS_NAMES[MY_LABEL]); Serial.print(" "); Serial.print(setName);
-    Serial.print(" "); Serial.print(filled + 1); Serial.print("/"); Serial.print(count);
+    Serial.print(" "); Serial.print(rec + 1); Serial.print("/"); Serial.print(count);
     Serial.println("] Press the button, then do the gesture.");
     if (!waitForTrigger()) return false;
     if (!captureGesture()) { Serial.println("  No movement detected - try again."); continue; }
-    extractFeatures(dst + filled * NUM_FEATURES);
+    extractFeatures(&window_[0][0], dst + filled * NUM_FEATURES);
     filled++;
+    for (int c = 0; c < copies; c++) {
+      augmentWindow(&window_[0][0], &augWin_[0][0]);
+      extractFeatures(&augWin_[0][0], dst + filled * NUM_FEATURES);
+      filled++;
+    }
+    rec++;
     Serial.println("  Recorded.");
   }
   return true;
+}
+
+// =====================================================================
+//              persistent storage in the board's internal flash
+// =====================================================================
+// The last sectors of the 1 MB flash hold two records, each with a header and a CRC32:
+//   DATA  (saved after 'collect' or 'import'): this board's feature rows
+//   MODEL (saved after federated training):    shared normalization + global model
+// Both are loaded at startup. They survive reset and power-off; uploading a new sketch
+// usually erases them, so keep a 'dump' file on the PC and send it back with 'import'.
+const uint32_t STORE_SECTOR  = 4096;          // nRF52840 flash sector size
+const uint32_t DATA_MAGIC    = 0x46474454;    // "FGDT"
+const uint32_t MODEL_MAGIC   = 0x46474D44;    // "FGMD"
+const uint16_t STORE_VERSION = 1;
+
+struct DataHeader {                           // 20 bytes
+  uint32_t magic;
+  uint16_t version;
+  uint8_t  boardId, numFeatures;
+  uint16_t maxTrain, testExamples;            // array sizes of the sketch that saved it
+  uint16_t nTrain, nTest;
+  uint32_t crc;                               // over trainF + testF
+};
+struct ModelHeader {                          // 16 bytes
+  uint32_t magic;
+  uint16_t version;
+  uint8_t  numFeatures, hidden;
+  uint16_t numClasses, numParams;
+  uint32_t crc;                               // over featMean + featStd + global_
+};
+static_assert(sizeof(DataHeader) % 4 == 0 && sizeof(ModelHeader) % 4 == 0, "headers must be word-sized");
+const uint32_t DATA_BYTES    = sizeof(DataHeader) + sizeof(trainF) + sizeof(testF);
+const uint32_t MODEL_BYTES   = sizeof(ModelHeader) + sizeof(featMean) + sizeof(featStd) + sizeof(global_);
+const uint32_t DATA_SECTORS  = (DATA_BYTES + STORE_SECTOR - 1) / STORE_SECTOR;
+const uint32_t MODEL_SECTORS = (MODEL_BYTES + STORE_SECTOR - 1) / STORE_SECTOR;
+
+mbed::FlashIAP flashIap;
+uint32_t storeBase = 0;                       // 0 = storage not available
+
+uint32_t crc32Update(uint32_t crc, const uint8_t* data, size_t len) {   // start with 0xFFFFFFFF, end with ~
+  for (size_t i = 0; i < len; i++) {
+    crc ^= data[i];
+    for (int b = 0; b < 8; b++) crc = (crc >> 1) ^ (0xEDB88320 & (0 - (crc & 1)));
+  }
+  return crc;
+}
+
+bool storageInit() {
+  if (flashIap.init() != 0) return false;
+  uint32_t end  = flashIap.get_flash_start() + flashIap.get_flash_size();
+  uint32_t base = end - (DATA_SECTORS + MODEL_SECTORS) * STORE_SECTOR;
+  uint32_t page = flashIap.get_page_size();
+  // never touch the program itself, and only work with the sector/page sizes assumed here
+  if (base < FLASHIAP_APP_ROM_END_ADDR || flashIap.get_sector_size(base) != STORE_SECTOR ||
+      page == 0 || page > 256 || 256 % page != 0) {
+    Serial.println("Flash storage not available on this board/sketch.");
+    return false;
+  }
+  storeBase = base;
+  return true;
+}
+uint32_t dataAddr()  { return storeBase; }
+uint32_t modelAddr() { return storeBase + DATA_SECTORS * STORE_SECTOR; }
+
+// Writes a byte stream to flash in page-sized pieces (flash is programmed in whole pages).
+struct FlashWriter {
+  uint32_t addr; uint8_t buf[256]; uint32_t used; bool ok;
+  void begin(uint32_t a) { addr = a; used = 0; ok = true; }
+  void flushFull() {
+    if (ok && flashIap.program(buf, addr, used) != 0) ok = false;
+    addr += used; used = 0;
+  }
+  void write(const void* data, uint32_t len) {
+    const uint8_t* p = (const uint8_t*)data;
+    while (len--) { buf[used++] = *p++; if (used == sizeof(buf)) flushFull(); }
+  }
+  void finish() {
+    if (!used) return;
+    uint32_t page = flashIap.get_page_size();
+    while (used % page) buf[used++] = flashIap.get_erase_value();   // pad the last page
+    flushFull();
+  }
+};
+
+bool saveData() {
+  if (!storeBase || !dataReady) return false;
+  DataHeader h = {DATA_MAGIC, STORE_VERSION, (uint8_t)BOARD_ID, (uint8_t)NUM_FEATURES,
+                  (uint16_t)MAX_TRAIN, (uint16_t)TEST_EXAMPLES, (uint16_t)nTrain, (uint16_t)nTest, 0};
+  h.crc = ~crc32Update(crc32Update(0xFFFFFFFF, (const uint8_t*)trainF, sizeof(trainF)),
+                       (const uint8_t*)testF, sizeof(testF));
+  FlashWriter w;
+  bool ok = flashIap.erase(dataAddr(), DATA_SECTORS * STORE_SECTOR) == 0;
+  w.begin(dataAddr());
+  w.write(&h, sizeof(h)); w.write(trainF, sizeof(trainF)); w.write(testF, sizeof(testF));
+  w.finish();
+  ok = ok && w.ok;
+  Serial.println(ok ? "Data saved to flash - it will be loaded automatically after a reset."
+                    : "Saving data to flash failed.");
+  return ok;
+}
+
+bool saveModel() {
+  if (!storeBase || !modelReady || !normReady) return false;
+  ModelHeader h = {MODEL_MAGIC, STORE_VERSION, (uint8_t)NUM_FEATURES, (uint8_t)HIDDEN,
+                   (uint16_t)NUM_CLASSES, (uint16_t)NUM_PARAMS, 0};
+  uint32_t c = crc32Update(0xFFFFFFFF, (const uint8_t*)featMean, sizeof(featMean));
+  c = crc32Update(c, (const uint8_t*)featStd, sizeof(featStd));
+  h.crc = ~crc32Update(c, (const uint8_t*)global_, sizeof(global_));
+  FlashWriter w;
+  bool ok = flashIap.erase(modelAddr(), MODEL_SECTORS * STORE_SECTOR) == 0;
+  w.begin(modelAddr());
+  w.write(&h, sizeof(h)); w.write(featMean, sizeof(featMean)); w.write(featStd, sizeof(featStd));
+  w.write(global_, sizeof(global_));
+  w.finish();
+  ok = ok && w.ok;
+  Serial.println(ok ? "Trained model saved to flash." : "Saving the model to flash failed.");
+  return ok;
+}
+
+// quiet = true at startup: say nothing when no record is stored
+bool loadData(bool quiet) {
+  if (!storeBase) return false;
+  DataHeader h;
+  flashIap.read(&h, dataAddr(), sizeof(h));
+  if (h.magic != DATA_MAGIC) { if (!quiet) Serial.println("No data stored in flash."); return false; }
+  if (h.version != STORE_VERSION || h.boardId != BOARD_ID || h.numFeatures != NUM_FEATURES ||
+      h.maxTrain != MAX_TRAIN || h.testExamples != TEST_EXAMPLES || h.nTrain > MAX_TRAIN ||
+      h.nTest > TEST_EXAMPLES || h.nTrain == 0) {
+    Serial.println("Stored data was saved by another BOARD_ID or other settings - ignored. Run 'collect' or 'import'.");
+    return false;
+  }
+  flashIap.read(trainF, dataAddr() + sizeof(h), sizeof(trainF));
+  flashIap.read(testF, dataAddr() + sizeof(h) + sizeof(trainF), sizeof(testF));
+  uint32_t c = ~crc32Update(crc32Update(0xFFFFFFFF, (const uint8_t*)trainF, sizeof(trainF)),
+                            (const uint8_t*)testF, sizeof(testF));
+  if (c != h.crc) { Serial.println("Stored data is damaged (CRC mismatch) - ignored."); nTrain = nTest = 0; return false; }
+  nTrain = h.nTrain; nTest = h.nTest;
+  dataReady = true;
+  if (normReady) standardizeAll();
+  Serial.print("Loaded from flash: "); Serial.print(nTrain); Serial.print(" training rows, ");
+  Serial.print(nTest); Serial.println(" test rows.");
+  return true;
+}
+
+bool loadModel(bool quiet) {
+  if (!storeBase) return false;
+  ModelHeader h;
+  flashIap.read(&h, modelAddr(), sizeof(h));
+  if (h.magic != MODEL_MAGIC) { if (!quiet) Serial.println("No model stored in flash."); return false; }
+  if (h.version != STORE_VERSION || h.numFeatures != NUM_FEATURES || h.hidden != HIDDEN ||
+      h.numClasses != NUM_CLASSES || h.numParams != NUM_PARAMS) {
+    Serial.println("Stored model has a different shape (other settings) - ignored.");
+    return false;
+  }
+  uint32_t a = modelAddr() + sizeof(h);
+  flashIap.read(featMean, a, sizeof(featMean)); a += sizeof(featMean);
+  flashIap.read(featStd, a, sizeof(featStd));   a += sizeof(featStd);
+  flashIap.read(global_, a, sizeof(global_));
+  uint32_t c = crc32Update(0xFFFFFFFF, (const uint8_t*)featMean, sizeof(featMean));
+  c = crc32Update(c, (const uint8_t*)featStd, sizeof(featStd));
+  if (~crc32Update(c, (const uint8_t*)global_, sizeof(global_)) != h.crc) {
+    Serial.println("Stored model is damaged (CRC mismatch) - ignored.");
+    return false;
+  }
+  normReady = true;
+  memcpy(model, global_, sizeof(model));
+  modelReady = true;
+  if (dataReady) standardizeAll();
+  Serial.println("Loaded the trained model from flash - 'infer' works right away.");
+  return true;
+}
+
+void forgetStored() {
+  if (!storeBase) return;
+  bool ok = flashIap.erase(storeBase, (DATA_SECTORS + MODEL_SECTORS) * STORE_SECTOR) == 0;
+  Serial.println(ok ? "Stored data and model erased from flash (what is in memory now stays until reset)."
+                    : "Erasing flash failed.");
+}
+
+const char* storedSummary() {
+  if (!storeBase) return "unavailable";
+  DataHeader d; ModelHeader m;
+  flashIap.read(&d, dataAddr(), sizeof(d));
+  flashIap.read(&m, modelAddr(), sizeof(m));
+  bool hd = d.magic == DATA_MAGIC, hm = m.magic == MODEL_MAGIC;
+  return hd && hm ? "data + model" : hd ? "data" : hm ? "model" : "nothing";
+}
+
+// 'import': receive FEAT lines (as printed by 'dump') from the PC, until a line "FEAT_END".
+// fed_logger.py does this with ":send <features file>".
+void runImport() {
+  Serial.println("Import: waiting for FEAT lines, ended by FEAT_END (fed_logger.py: ':send <file>').");
+  static char buf[640];
+  size_t len = 0;
+  int nt = 0, ns = 0, wrongBoard = 0, bad = 0;
+  bool finished = false, tooLong = false;
+  unsigned long last = millis();
+  while (!finished && millis() - last < 15000) {
+    BLE.poll();
+    while (Serial.available() > 0 && !finished) {
+      char c = (char)Serial.read();
+      last = millis();
+      if (c == '\r') continue;
+      if (c != '\n') { if (len < sizeof(buf) - 1) buf[len++] = c; else tooLong = true; continue; }
+      buf[len] = '\0'; len = 0;
+      if (tooLong) { tooLong = false; bad++; continue; }
+      if (strncmp(buf, "FEAT_END", 8) == 0) { finished = true; break; }
+      if (strncmp(buf, "FEAT,", 5) != 0) continue;
+      char* save = NULL;
+      strtok_r(buf, ",", &save);                                   // "FEAT"
+      char* board = strtok_r(NULL, ",", &save);
+      char* set   = strtok_r(NULL, ",", &save);
+      strtok_r(NULL, ",", &save);                                  // label (implied by the board)
+      strtok_r(NULL, ",", &save);                                  // augmented flag
+      if (!board || !set || strcmp(board, "board") == 0) continue; // header line
+      if (toupper((unsigned char)board[0]) != boardLetter(BOARD_ID) || board[1]) { wrongBoard++; continue; }
+      bool isTrain = strcmp(set, "train") == 0;
+      if (!isTrain && strcmp(set, "test") != 0) { bad++; continue; }
+      if ((isTrain && nt >= MAX_TRAIN) || (!isTrain && ns >= TEST_EXAMPLES)) { bad++; continue; }
+      float* dst = isTrain ? trainF[nt] : testF[ns];
+      int j = 0;
+      for (char* t = strtok_r(NULL, ",", &save); t && j < NUM_FEATURES; t = strtok_r(NULL, ",", &save)) dst[j++] = strtof(t, NULL);
+      if (j != NUM_FEATURES) { bad++; continue; }
+      if (isTrain) nt++; else ns++;
+    }
+  }
+  if (!finished || nt == 0) {
+    if (!finished) Serial.println("Import timed out - nothing changed.");
+    else if (wrongBoard) {
+      Serial.print("Import: the "); Serial.print(wrongBoard); Serial.print(" rows belong to another board, not board ");
+      Serial.print(boardLetter(BOARD_ID)); Serial.println(" - nothing changed. Send this board's own features file.");
+    } else Serial.println("Import: no training rows found - nothing changed.");
+    if (!loadData(true)) { dataReady = false; nTrain = nTest = 0; }  // restore what was there
+    return;
+  }
+  nTrain = nt; nTest = ns;
+  dataReady = true; normReady = false; modelReady = false; mode = MODE_IDLE;
+  Serial.print("Imported "); Serial.print(nt); Serial.print(" training rows and "); Serial.print(ns);
+  Serial.print(" test rows");
+  if (wrongBoard) { Serial.print(" (skipped "); Serial.print(wrongBoard); Serial.print(" rows of another board)"); }
+  if (bad) { Serial.print(" (skipped "); Serial.print(bad); Serial.print(" unreadable or extra rows)"); }
+  Serial.println(".");
+  saveData();
 }
 
 void runCollect() {
@@ -814,13 +1160,14 @@ void runCollect() {
   Serial.print("=== COLLECT "); Serial.print(CLASS_NAMES[MY_LABEL]);
   Serial.print(": "); Serial.print(TRAIN_EXAMPLES); Serial.print(" training + ");
   Serial.print(TEST_EXAMPLES); Serial.println(" test examples ===");
-  if (!recordSet(&trainF[0][0], TRAIN_EXAMPLES, "train", nTrain) ||
-      !recordSet(&testF[0][0], TEST_EXAMPLES, "test", nTest)) {
+  if (!recordSet(&trainF[0][0], TRAIN_EXAMPLES, "train", AUG_COPIES, nTrain) ||
+      !recordSet(&testF[0][0], TEST_EXAMPLES, "test", 0, nTest)) {      // test: real recordings only
     Serial.println("Collection cancelled.");
     nTrain = nTest = 0;
     return;
   }
   dataReady = true;
+  saveData();
   Serial.println(IS_COORD ? "Data ready. When all other boards are also ready, type 'fedtrain'."
                           : "Data ready. Waiting for the coordinator to start federated training.");
 }
@@ -874,7 +1221,7 @@ int argmax(const float* p) {
 
 // SGD on this board's own data (label MY_LABEL), starting from `model`.
 void localTrain(int epochs, float lr) {
-  int order[TRAIN_EXAMPLES];
+  int order[MAX_TRAIN];
   for (int i = 0; i < nTrain; i++) order[i] = i;
   float hid[HIDDEN], prob[NUM_CLASSES], dz[NUM_CLASSES], dh[HIDDEN], mask[HIDDEN];
   const float keepScale = 1.0f / (1.0f - DROPOUT_RATE);
@@ -1239,6 +1586,7 @@ void runFedTrain(int rounds) {
   Serial.println("Type 'infer' to test the global model.");
   delay(200);
   disconnectAll();
+  saveModel();
 }
 
 // =====================================================================
@@ -1282,7 +1630,7 @@ void participantWork() {
 void runInference() {
   if (!captureGesture()) { Serial.println("  No movement detected - press the button and try again."); return; }
   float f[NUM_FEATURES], x[NUM_FEATURES], hid[HIDDEN], prob[NUM_CLASSES];
-  extractFeatures(f);
+  extractFeatures(&window_[0][0], f);
   standardize(f, x);
   forward(x, hid, prob, NULL);
   int best = argmax(prob);
@@ -1291,12 +1639,73 @@ void runInference() {
     Serial.print(boardLetter(c)); Serial.print(" "); Serial.print(prob[c] * 100.0f, 1); Serial.print("%");
     if (c < NUM_CLASSES - 1) Serial.print(", ");
   }
-  Serial.println(")");
+  Serial.print(")");
+  if (truthLabel >= 0) {
+    confusion[truthLabel][best]++;
+    Serial.print("   true: "); Serial.print(boardLetter(truthLabel));
+    Serial.print(best == truthLabel ? "  correct" : "  WRONG");
+  }
+  Serial.println();
+}
+
+// ---------------------------------------------------------------- evaluation helpers
+// dump: every feature row this board holds, as CSV lines starting with "FEAT,".
+// Raw (not standardized) features; "augmented" = 1 for the generated copies.
+void dumpFeatures() {
+  if (!dataReady) { Serial.println("No data yet - run 'collect' first."); return; }
+  Serial.print("FEAT,board,set,label,augmented");
+  for (int j = 0; j < NUM_FEATURES; j++) { Serial.print(",f"); Serial.print(j); }
+  Serial.println();
+  for (int set = 0; set < 2; set++) {
+    int rows = set == 0 ? nTrain : nTest;
+    for (int i = 0; i < rows; i++) {
+      const float* f = set == 0 ? trainF[i] : testF[i];
+      bool aug = set == 0 && (i % (1 + AUG_COPIES)) != 0;    // each recording is followed by its copies
+      Serial.print("FEAT,"); Serial.print(boardLetter(BOARD_ID));
+      Serial.print(set == 0 ? ",train," : ",test,");
+      Serial.print((int)MY_LABEL); Serial.print(aug ? ",1" : ",0");
+      for (int j = 0; j < NUM_FEATURES; j++) { Serial.print(","); Serial.print(f[j], 5); }
+      Serial.println();
+    }
+  }
+  Serial.print("Dumped "); Serial.print(nTrain); Serial.print(" training rows and ");
+  Serial.print(nTest); Serial.println(" test rows.");
+}
+
+void printConfusion() {
+  int total = 0, correct = 0;
+  Serial.println("Confusion matrix (rows = true gesture, columns = predicted):");
+  Serial.print("        ");
+  for (int p = 0; p < NUM_CLASSES; p++) { Serial.print("  pred "); Serial.print(boardLetter(p)); }
+  Serial.println();
+  for (int t = 0; t < NUM_CLASSES; t++) {
+    Serial.print("true "); Serial.print(boardLetter(t)); Serial.print("  ");
+    for (int p = 0; p < NUM_CLASSES; p++) {
+      int v = confusion[t][p];
+      Serial.print(v < 10 ? "       " : v < 100 ? "      " : "     "); Serial.print(v);
+      total += v; if (t == p) correct += v;
+    }
+    Serial.println();
+  }
+  Serial.print("Accuracy: "); Serial.print(correct); Serial.print("/"); Serial.print(total);
+  if (total) { Serial.print(" = "); Serial.print(100.0f * correct / total, 1); Serial.print("%"); }
+  Serial.println();
+  // the same matrix as CSV for fed_logger.py
+  Serial.print("CONF,true");
+  for (int p = 0; p < NUM_CLASSES; p++) { Serial.print(",pred_"); Serial.print(boardLetter(p)); }
+  Serial.println();
+  for (int t = 0; t < NUM_CLASSES; t++) {
+    Serial.print("CONF,"); Serial.print(boardLetter(t));
+    for (int p = 0; p < NUM_CLASSES; p++) { Serial.print(","); Serial.print(confusion[t][p]); }
+    Serial.println();
+  }
 }
 
 void printHelp() {
   if (IS_COORD) Serial.println("Commands: collect | fedtrain [rounds] | infer | stop | status | help   ('go' = button)");
   else          Serial.println("Commands: collect | infer | stop | status | help   ('go' = button)");
+  Serial.println("Evaluation: dump | truth a/b/c/off | confusion | confusion reset");
+  Serial.println("Storage:    save | forget | import   (data is saved automatically after 'collect')");
 }
 
 void printStatus() {
@@ -1313,7 +1722,8 @@ void printStatus() {
     Serial.print(" | link: "); Serial.print(BLE.connected() ? "connected" : "not connected");
   }
   Serial.print(" | model: "); Serial.print(modelReady ? "ready" : "not ready");
-  Serial.print(" | last global round: "); Serial.println(IS_COORD ? lastPrintedRound : globalRound);
+  Serial.print(" | last global round: "); Serial.print(IS_COORD ? lastPrintedRound : globalRound);
+  Serial.print(" | flash: "); Serial.println(storedSummary());
 }
 
 void handleCommand(const char* cmd) {
@@ -1334,6 +1744,35 @@ void handleCommand(const char* cmd) {
     printHelp();
   } else if (strcmp(cmd, "go") == 0) {
     Serial.println("Not in inference mode.");
+  } else if (strcmp(cmd, "dump") == 0) {
+    dumpFeatures();
+  } else if (strcmp(cmd, "save") == 0) {
+    if (!dataReady && !modelReady) Serial.println("Nothing to save yet.");
+    if (dataReady) saveData();
+    if (modelReady) saveModel();
+  } else if (strcmp(cmd, "forget") == 0) {
+    forgetStored();
+  } else if (strcmp(cmd, "import") == 0) {
+    runImport();
+  } else if (strncmp(cmd, "truth", 5) == 0) {
+    char c = cmd[5] == ' ' ? cmd[6] : 0;
+    if (strcmp(cmd + 5, " off") == 0) {
+      truthLabel = -1;
+      Serial.println("True gesture cleared - predictions are no longer counted.");
+    } else if (c >= 'a' && c < 'a' + NUM_CLASSES && cmd[7] == 0) {
+      truthLabel = c - 'a';
+      Serial.print("Next predictions are counted as true gesture "); Serial.print(CLASS_NAMES[truthLabel]);
+      Serial.println(". Type 'confusion' to see the matrix.");
+    } else {
+      Serial.print("Usage: truth a");
+      for (int k = 1; k < NUM_CLASSES; k++) { Serial.print("/"); Serial.print((char)('a' + k)); }
+      Serial.println(" or truth off");
+    }
+  } else if (strcmp(cmd, "confusion") == 0) {
+    printConfusion();
+  } else if (strcmp(cmd, "confusion reset") == 0) {
+    memset(confusion, 0, sizeof(confusion));
+    Serial.println("Confusion matrix cleared.");
   } else {
     Serial.print("Unknown command: "); Serial.println(cmd);
     printHelp();
@@ -1358,6 +1797,11 @@ void setup() {
   for (int k = 0; k < MAX_LINKS; k++) {
     links[k].used = false; links[k].excluded = false; links[k].boardId = -1; links[k].reconnectFails = 0;
     resetLinkFlags(links[k]);
+  }
+
+  if (storageInit()) {
+    loadData(true);
+    loadModel(true);
   }
 
   if (!IS_COORD) {
@@ -1388,6 +1832,7 @@ void loop() {
     if (wasConnected && !c) Serial.println("Coordinator disconnected.");
     wasConnected = c;
     participantWork();
+    if (pendingSaveModel && !c) { pendingSaveModel = false; saveModel(); }   // flash writes pause the CPU briefly
     setRgb(false, modelReady && !c, c);
   } else {
     setRgb(false, modelReady, connectedMask() != 0);
